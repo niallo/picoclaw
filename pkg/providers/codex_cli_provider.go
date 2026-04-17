@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -35,6 +37,11 @@ func (p *CodexCliProvider) Chat(
 	}
 
 	prompt := p.buildPrompt(messages, tools)
+	imagePaths, cleanupImages, err := materializeCodexCLIImages(messages)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupImages()
 
 	args := []string{
 		"exec",
@@ -48,6 +55,9 @@ func (p *CodexCliProvider) Chat(
 	}
 	if p.workspace != "" {
 		args = append(args, "-C", p.workspace)
+	}
+	for _, imagePath := range imagePaths {
+		args = append(args, "--image", imagePath)
 	}
 	args = append(args, "-") // read prompt from stdin
 
@@ -83,6 +93,100 @@ func (p *CodexCliProvider) Chat(
 	}
 
 	return p.parseJSONLEvents(stdout.String())
+}
+
+func materializeCodexCLIImages(messages []Message) ([]string, func(), error) {
+	var paths []string
+	cleanup := func() {
+		for _, path := range paths {
+			_ = os.Remove(path)
+		}
+	}
+
+	for _, msg := range messages {
+		for _, mediaURL := range msg.Media {
+			mimeType, data, ext, ok := parseCodexCLIImageDataURL(mediaURL)
+			if !ok {
+				continue
+			}
+
+			pattern := "picoclaw-codex-image-*"
+			if ext != "" {
+				pattern += ext
+			}
+			f, err := os.CreateTemp("", pattern)
+			if err != nil {
+				cleanup()
+				return nil, func() {}, fmt.Errorf("codex cli image temp file: %w", err)
+			}
+			if _, err := f.Write(data); err != nil {
+				name := f.Name()
+				_ = f.Close()
+				_ = os.Remove(name)
+				cleanup()
+				return nil, func() {}, fmt.Errorf("codex cli image write (%s): %w", mimeType, err)
+			}
+			if err := f.Close(); err != nil {
+				name := f.Name()
+				_ = os.Remove(name)
+				cleanup()
+				return nil, func() {}, fmt.Errorf("codex cli image finalize (%s): %w", mimeType, err)
+			}
+			paths = append(paths, f.Name())
+		}
+	}
+
+	return paths, cleanup, nil
+}
+
+func parseCodexCLIImageDataURL(mediaURL string) (mimeType string, data []byte, ext string, ok bool) {
+	if !strings.HasPrefix(mediaURL, "data:image/") {
+		return "", nil, "", false
+	}
+
+	payload := strings.TrimPrefix(mediaURL, "data:")
+	meta, encoded, found := strings.Cut(payload, ",")
+	if !found {
+		return "", nil, "", false
+	}
+	if !strings.HasSuffix(meta, ";base64") {
+		return "", nil, "", false
+	}
+
+	mimeType = strings.TrimSuffix(meta, ";base64")
+	if mimeType == "" {
+		return "", nil, "", false
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return "", nil, "", false
+	}
+
+	return mimeType, decoded, codexCLIImageExtension(mimeType), true
+}
+
+func codexCLIImageExtension(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "image/bmp":
+		return ".bmp"
+	case "image/tiff":
+		return ".tiff"
+	default:
+		subtype := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(mimeType), "image/"))
+		if subtype != "" && !strings.Contains(subtype, "/") {
+			return "." + subtype
+		}
+		return ""
+	}
 }
 
 // GetDefaultModel returns the default model identifier.

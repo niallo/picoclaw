@@ -1,7 +1,9 @@
 package providers
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -353,6 +355,53 @@ func TestBuildPrompt_ToolResults(t *testing.T) {
 	}
 }
 
+func TestParseCodexCLIImageDataURL(t *testing.T) {
+	pngData := base64.StdEncoding.EncodeToString([]byte("fake-png"))
+	mimeType, data, ext, ok := parseCodexCLIImageDataURL("data:image/png;base64," + pngData)
+	if !ok {
+		t.Fatal("expected image data url to parse")
+	}
+	if mimeType != "image/png" {
+		t.Fatalf("mimeType = %q, want image/png", mimeType)
+	}
+	if ext != ".png" {
+		t.Fatalf("ext = %q, want .png", ext)
+	}
+	if !bytes.Equal(data, []byte("fake-png")) {
+		t.Fatalf("decoded data mismatch: %q", string(data))
+	}
+}
+
+func TestMaterializeCodexCLIImages(t *testing.T) {
+	jpgData := base64.StdEncoding.EncodeToString([]byte("jpeg-bytes"))
+	messages := []Message{
+		{Role: "user", Content: "see image", Media: []string{"data:image/jpeg;base64," + jpgData}},
+		{Role: "assistant", Content: "ack"},
+	}
+
+	paths, cleanup, err := materializeCodexCLIImages(messages)
+	if err != nil {
+		t.Fatalf("materializeCodexCLIImages() error: %v", err)
+	}
+	if len(paths) != 1 {
+		t.Fatalf("paths count = %d, want 1", len(paths))
+	}
+	if filepath.Ext(paths[0]) != ".jpg" {
+		t.Fatalf("image path ext = %q, want .jpg", filepath.Ext(paths[0]))
+	}
+	data, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatalf("reading image file: %v", err)
+	}
+	if string(data) != "jpeg-bytes" {
+		t.Fatalf("image file contents = %q, want jpeg-bytes", string(data))
+	}
+	cleanup()
+	if _, err := os.Stat(paths[0]); !os.IsNotExist(err) {
+		t.Fatalf("expected cleanup to remove %s, stat err = %v", paths[0], err)
+	}
+}
+
 func TestBuildPrompt_SystemAndTools(t *testing.T) {
 	p := &CodexCliProvider{}
 	messages := []Message{
@@ -513,6 +562,47 @@ echo '{"type":"turn.completed"}'`
 	}
 	if !strings.Contains(args, "--dangerously-bypass-approvals-and-sandbox") {
 		t.Errorf("args should contain bypass flag, got: %s", args)
+	}
+}
+
+func TestCodexCliProvider_MockCLI_WithImages(t *testing.T) {
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "codex")
+	script := `#!/bin/bash
+echo "$@" > "` + filepath.Join(tmpDir, "args.txt") + `"
+echo '{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"ok"}}'
+echo '{"type":"turn.completed"}'`
+
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &CodexCliProvider{
+		command:   scriptPath,
+		workspace: "/tmp/test-workspace",
+	}
+
+	imageData := base64.StdEncoding.EncodeToString([]byte("png-bytes"))
+	messages := []Message{{
+		Role:    "user",
+		Content: "check screenshot",
+		Media:   []string{"data:image/png;base64," + imageData},
+	}}
+	_, err := p.Chat(context.Background(), messages, nil, "codex-cli", nil)
+	if err != nil {
+		t.Fatalf("Chat() error: %v", err)
+	}
+
+	argsData, err := os.ReadFile(filepath.Join(tmpDir, "args.txt"))
+	if err != nil {
+		t.Fatalf("reading args: %v", err)
+	}
+	args := string(argsData)
+	if !strings.Contains(args, "--image ") {
+		t.Fatalf("args should contain --image, got: %s", args)
+	}
+	if strings.Contains(args, "-m codex-cli") {
+		t.Fatalf("args should not contain model flag for codex-cli sentinel, got: %s", args)
 	}
 }
 
